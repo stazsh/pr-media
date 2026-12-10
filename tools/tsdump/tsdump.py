@@ -12,6 +12,7 @@ window are shown whole, latest first. Files go to ~/Desktop (--out-dir or TSDUMP
 Default output: the conversation and every tool call with its arguments. --full adds the
 tool results. Opens the file in less (arrows, /search, q to quit) when run in a terminal, and
 prints its path; --no-pager or a pipe prints the path, the counts, then the file.
+In a terminal the Markdown shows in colour; the file stays plain Markdown. --plain or NO_COLOR turns it off.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -173,6 +175,7 @@ def main():
 	parser.add_argument("--out-dir", default=os.environ.get("TSDUMP_DIR") or default_folder())
 	parser.add_argument("--max-result-chars", type=int, default=4000)
 	parser.add_argument("--no-pager", action="store_true", help="print the dump instead of opening it in less")
+	parser.add_argument("--plain", action="store_true", help="show the Markdown as it is, without colours")
 	args = parser.parse_args()
 
 	start, end = window(args)
@@ -197,7 +200,7 @@ def main():
 	path = folder / f"troubleshoot-{'full' if args.full else 'lite'}-{datetime.now():%Y%m%d-%H%M%S}.md"
 	path.write_text(text)
 	calls = sum(1 for m in messages if m["role"] == "tool")
-	show(path, f"{len(conversations)} chats, {calls} tool calls", text, args.no_pager)
+	show(path, f"{len(conversations)} chats, {calls} tool calls", text, args.no_pager, args.plain)
 
 
 def window(args: argparse.Namespace) -> tuple[datetime | None, datetime | None]:
@@ -246,19 +249,101 @@ def default_folder() -> str:
 	return str(desktop) if desktop.is_dir() else str(Path.home() / "troubleshoot-dumps")
 
 
-def show(path: Path, counts: str, text: str, no_pager: bool):
+# ANSI styles for the terminal view
+RESET, BOLD, DIM, ITALIC, UNDERLINE = "\033[0m", "\033[1m", "\033[2m", "\033[3m", "\033[4m"
+RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, GREY = (f"\033[{n}m" for n in (31, 32, 33, 34, 35, 36, 90))
+STATUS_COLOURS = {"Failed": RED, "Idle": GREEN, "Running": YELLOW, "Waiting": YELLOW}
+INLINE = [
+	(re.compile(r"`([^`]+)`"), lambda m: f"{CYAN}{m[1]}{RESET}"),
+	(re.compile(r"\*\*([^*]+)\*\*"), lambda m: f"{BOLD}{m[1]}{RESET}"),
+	(re.compile(r"(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])"), lambda m: f"{ITALIC}{m[1]}{RESET}"),
+	(re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)"), lambda m: f"{UNDERLINE}{m[1]}{RESET} {GREY}{m[2]}{RESET}"),
+]
+
+
+def colourise(text: str) -> str:
+	"""The dump's Markdown with terminal colours, line by line: it only uses a few line shapes."""
+	out, after_title, in_result = [], False, False
+	for line in text.splitlines():
+		stripped = line.strip()
+		if stripped.startswith("```") and line.startswith("    "):
+			in_result = not in_result
+			continue
+		if in_result:
+			out.append(f"{GREY}{line}{RESET}")
+		elif after_title:
+			out.append(chat_info(line))
+		elif line.startswith("# "):
+			out.append(f"{BOLD}{CYAN}{line[2:]}{RESET}")
+		elif line.startswith("## "):
+			out.append(f"{BOLD}{YELLOW}{line[3:]}{RESET}")
+		elif set(stripped) == {"="}:
+			out.append(f"{BLUE}{'━' * len(stripped)}{RESET}")
+		elif line.startswith("- **Q:** "):
+			out.append(f"{BOLD}{GREEN}Q {RESET}{BOLD}{line[9:]}{RESET}")
+		elif re.match(r"- R\d+ \(", line):
+			number, _, rest = line[2:].partition(" ")
+			rest = rest.replace("discarded", f"{RED}discarded{GREY}")
+			out.append(f"{MAGENTA}{BOLD}{number}{RESET} {GREY}{rest}{RESET}")
+		elif line.startswith("  - `"):
+			name, _, arguments = line[5:].partition("` ")
+			out.append(f"  {MAGENTA}▸ {name}{RESET} {GREY}{arguments}{RESET}")
+		elif line.startswith("  > ") or line == "  >":
+			out.append(f"  {BLUE}│{RESET} {reply_line(line[4:])}")
+		elif line.startswith("- **Tools:** "):
+			out.append(f"{GREY}{BOLD}Tools{RESET}{GREY} {line[13:]}{RESET}")
+		else:
+			out.append(inline(line))
+		after_title = line.startswith("## ")
+	return "\n".join(out) + "\n"
+
+
+def chat_info(line: str) -> str:
+	"""The line under a chat's title: its fields dim, its status in colour."""
+	parts = line.split(" · ")
+	if len(parts) > 1 and parts[1] in STATUS_COLOURS:
+		parts[1] = f"{STATUS_COLOURS[parts[1]]}{parts[1]}{GREY}"
+	return f"{GREY}{' · '.join(parts)}{RESET}"
+
+
+def reply_line(line: str) -> str:
+	"""A line of the model's reply: its headings, lists and inline Markdown."""
+	heading = re.match(r"(#{1,6})\s+(.*)", line)
+	if heading:
+		return f"{BOLD}{UNDERLINE}{heading[2]}{RESET}"
+	bullet = re.match(r"(\s*)[-*+]\s+(.*)", line)
+	if bullet:
+		return f"{bullet[1]}{CYAN}•{RESET} {inline(bullet[2])}"
+	if line.startswith("|"):
+		return f"{GREY}{line}{RESET}" if set(line) <= set("|-: ") else inline(line)
+	return inline(line)
+
+
+def inline(text: str) -> str:
+	for pattern, style in INLINE:
+		text = pattern.sub(style, text)
+	return text
+
+
+def wants_colour(plain: bool) -> bool:
+	return not plain and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
+
+
+def show(path: Path, counts: str, text: str, no_pager: bool, plain: bool = False):
 	"""Open the dump in a pager in a terminal, then print its path, so it stays on screen."""
 	pager = shlex.split(os.environ.get("TSDUMP_PAGER", "less -R -i -M"))
+	shown = colourise(text) if wants_colour(plain) else text
 	if no_pager or not sys.stdout.isatty() or not shutil.which(pager[0]):
 		try:
 			print(f"{path}\n{counts}\n")
-			print(text, flush=True)
+			print(shown, flush=True)
 		except BrokenPipeError:  # a reader such as head stopped early; the file is saved
 			os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 		return
 	env = {**os.environ, "LESSCHARSET": os.environ.get("LESSCHARSET", "utf-8")}
 	try:
-		subprocess.run([*pager, str(path)], env=env)
+		# Fed on stdin, so the colours show; quitting early is fine, communicate() ignores the closed pipe
+		subprocess.run(pager, input=shown.encode(), env=env)
 	except KeyboardInterrupt:
 		pass
 	print(f"{path}\n{counts}")
