@@ -8,7 +8,8 @@ Troubleshoot Conversation, Troubleshoot Message and Team.
 
 HOURS: chats active in the last HOURS (default 5; 0 for all), shown whole, latest first.
 Default output: the conversation and every tool call with its arguments. --full adds the
-tool results. Prints the file's path, the counts, then the file.
+tool results. Opens the file in less (arrows, /search, q to quit) when run in a terminal, and
+prints its path; --no-pager or a pipe prints the path, the counts, then the file.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -157,6 +160,7 @@ def main():
 	parser.add_argument("--profile", default=os.environ.get("TSDUMP_PROFILE", "cloud-prod"))
 	parser.add_argument("--out-dir", default=os.environ.get("TSDUMP_DIR", "~/troubleshoot-dumps"))
 	parser.add_argument("--max-result-chars", type=int, default=4000)
+	parser.add_argument("--no-pager", action="store_true", help="print the dump instead of opening it in less")
 	args = parser.parse_args()
 
 	filters = []
@@ -178,8 +182,19 @@ def main():
 	path = folder / f"troubleshoot-{'full' if args.full else 'lite'}-{datetime.now():%Y%m%d-%H%M%S}.md"
 	path.write_text(text)
 	calls = sum(1 for m in messages if m["role"] == "tool")
-	print(f"{path}\n{len(conversations)} chats, {calls} tool calls\n")
-	print(text)
+	show(f"{path}\n{len(conversations)} chats, {calls} tool calls\n", text, args.no_pager)
+
+
+def show(header: str, text: str, no_pager: bool):
+	"""Open the dump in a pager in a terminal; the path is printed again after it closes."""
+	pager = shlex.split(os.environ.get("TSDUMP_PAGER", "less -R -i"))
+	if no_pager or not sys.stdout.isatty() or not shutil.which(pager[0]):
+		print(header)
+		print(text)
+		return
+	env = {**os.environ, "LESSCHARSET": os.environ.get("LESSCHARSET", "utf-8")}
+	subprocess.run(pager, input=f"{header}\n{text}", text=True, env=env)
+	print(header.rstrip())
 
 
 if __name__ == "__main__":
