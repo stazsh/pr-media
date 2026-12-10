@@ -25,6 +25,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 
+ROW_LIMIT = 100000
 CHUNK = 40  # conversations per message query, to keep the filter short
 SEPARATOR = "\n" + "=" * 80 + "\n\n"
 CONVERSATION_FIELDS = "name,title,team,user,status,resource_type,resource,allow_database_queries,creation,modified"
@@ -33,14 +34,18 @@ MESSAGE_FIELDS = "name,conversation,role,message,discarded,input_tokens,output_t
 
 def frappectl_list(profile: str, doctype: str, filters: list, fields: str, order_by: str) -> list[dict]:
 	command = ["frappectl", "-s", profile, "--json", "doc", "list", doctype, "--filters-json", json.dumps(filters)]
-	command += ["--fields", fields, "--order-by", order_by, "--all"]
+	# --all stops at 200 rows, so ask for one big page and fail if it fills up
+	command += ["--fields", fields, "--order-by", order_by, "--limit", str(ROW_LIMIT)]
 	try:
 		result = subprocess.run(command, capture_output=True, text=True)
 	except FileNotFoundError:
 		sys.exit("tsdump: frappectl isn't installed or isn't on PATH.")
 	if result.returncode != 0:
 		sys.exit(f"tsdump: frappectl failed for {doctype}: {result.stderr.strip()[-500:]}")
-	return json.loads(result.stdout or "[]")
+	rows = json.loads(result.stdout or "[]")
+	if len(rows) >= ROW_LIMIT:
+		sys.exit(f"tsdump: {doctype} hit the {ROW_LIMIT}-row limit; use fewer hours or --team.")
+	return rows
 
 
 def team_owners(profile: str, conversations: list[dict]) -> dict[str, str]:
