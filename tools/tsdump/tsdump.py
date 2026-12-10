@@ -187,19 +187,22 @@ def main():
 	path = folder / f"troubleshoot-{'full' if args.full else 'lite'}-{datetime.now():%Y%m%d-%H%M%S}.md"
 	path.write_text(text)
 	calls = sum(1 for m in messages if m["role"] == "tool")
-	show(f"{path}\n{len(conversations)} chats, {calls} tool calls\n", text, args.no_pager)
+	show(path, f"{len(conversations)} chats, {calls} tool calls", text, args.no_pager)
 
 
-def show(header: str, text: str, no_pager: bool):
-	"""Open the dump in a pager in a terminal; the path is printed again after it closes."""
-	pager = shlex.split(os.environ.get("TSDUMP_PAGER", "less -R -i"))
+def show(path: Path, counts: str, text: str, no_pager: bool):
+	"""Open the dump in a pager in a terminal, then print its path, so it stays on screen."""
+	pager = shlex.split(os.environ.get("TSDUMP_PAGER", "less -R -i -M"))
 	if no_pager or not sys.stdout.isatty() or not shutil.which(pager[0]):
-		print(header)
+		print(f"{path}\n{counts}\n")
 		print(text)
 		return
 	env = {**os.environ, "LESSCHARSET": os.environ.get("LESSCHARSET", "utf-8")}
-	subprocess.run(pager, input=f"{header}\n{text}", text=True, env=env)
-	print(header.rstrip())
+	try:
+		subprocess.run([*pager, str(path)], env=env)
+	except KeyboardInterrupt:
+		pass
+	print(f"{path}\n{counts}")
 
 
 if __name__ == "__main__":
