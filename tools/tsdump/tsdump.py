@@ -4,9 +4,11 @@
 Reads through frappectl (read-only), so it needs a frappectl profile that can read
 Troubleshoot Conversation, Troubleshoot Message and Team.
 
-  tsdump [HOURS] [--full] [--team TEAM] [--profile PROFILE] [--out-dir DIR]
+  tsdump [DURATION] [--from TIME [--to TIME]] [--full] [--team TEAM] [--profile PROFILE] [--out-dir DIR]
 
-HOURS: chats active in the last HOURS (default 5; 0 for all), shown whole, latest first.
+DURATION: 90m, 6h, 2d or plain hours (default 5h; 0 for all). --from/--to take "YYYY-MM-DD HH:MM",
+"YYYY-MM-DD" or "HH:MM" (today), in your local time; --to defaults to now. Chats active in the
+window are shown whole, latest first. Files go to ~/Desktop (--out-dir or TSDUMP_DIR).
 Default output: the conversation and every tool call with its arguments. --full adds the
 tool results. Opens the file in less (arrows, /search, q to quit) when run in a terminal, and
 prints its path; --no-pager or a pipe prints the path, the counts, then the file.
@@ -23,9 +25,12 @@ import subprocess
 import sys
 from collections import Counter
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 ROW_LIMIT = 100000
+SERVER_TZ = os.environ.get("TSDUMP_SERVER_TZ", "Asia/Kolkata")  # prod stores times in this zone
+UNITS = {"m": 1 / 60, "h": 1, "d": 24}
 CHUNK = 40  # conversations per message query, to keep the filter short
 SEPARATOR = "\n" + "=" * 80 + "\n\n"
 CONVERSATION_FIELDS = "name,title,team,user,status,resource_type,resource,allow_database_queries,creation,modified"
@@ -68,7 +73,7 @@ def render(conversations: list[dict], messages: list[dict], owners: dict, args: 
 		body = chat_messages(rows, calls, args.full, args.max_result_chars)
 		used = ", ".join(f"{name} ×{count}" for name, count in calls.most_common()) or "none"
 		chats.append("".join([chat_header(chat, total, owners), *body, f"- **Tools:** {sum(calls.values())}: {used}\n"]))
-	window = f"last {args.hours:g} h" if args.hours else "all time"
+	window = args.window_label
 	kind = "with tool results" if args.full else "no tool results"
 	head = f"# Troubleshoot chats ({kind}): {len(conversations)} chats | ${grand_total:.4f} | {window}"
 	head += f" | team {args.team}" if args.team else ""
@@ -159,19 +164,24 @@ def result_block(result, max_chars: int) -> str:
 
 def main():
 	parser = argparse.ArgumentParser(prog="tsdump", description="Dump Frappe Cloud Troubleshoot chats to Markdown.")
-	parser.add_argument("hours", nargs="?", type=float, default=5, help="chats active in the last HOURS; 0 for all")
+	parser.add_argument("duration", nargs="?", default="5h", help="90m, 6h, 2d or hours; 0 for all")
+	parser.add_argument("--from", dest="start", help='window start: "YYYY-MM-DD HH:MM", "YYYY-MM-DD" or "HH:MM"')
+	parser.add_argument("--to", dest="end", help="window end, same forms; default now")
 	parser.add_argument("--full", action="store_true", help="add each tool call's result")
 	parser.add_argument("--team", help="only this team's chats (the team's id)")
 	parser.add_argument("--profile", default=os.environ.get("TSDUMP_PROFILE", "cloud-prod"))
-	parser.add_argument("--out-dir", default=os.environ.get("TSDUMP_DIR", "~/troubleshoot-dumps"))
+	parser.add_argument("--out-dir", default=os.environ.get("TSDUMP_DIR") or default_folder())
 	parser.add_argument("--max-result-chars", type=int, default=4000)
 	parser.add_argument("--no-pager", action="store_true", help="print the dump instead of opening it in less")
 	args = parser.parse_args()
 
+	start, end = window(args)
 	filters = []
-	if args.hours:
-		since = datetime.now() - timedelta(hours=args.hours)
-		filters.append(["modified", ">", since.strftime("%Y-%m-%d %H:%M:%S")])
+	if start:
+		filters.append(["modified", ">=", server_time(start)])
+	if end:
+		filters.append(["creation", "<=", server_time(end)])
+	args.window_label = label(start, end)
 	if args.team:
 		filters.append(["team", "=", args.team])
 	conversations = frappectl_list(args.profile, "Troubleshoot Conversation", filters, CONVERSATION_FIELDS, "modified desc")
@@ -190,12 +200,61 @@ def main():
 	show(path, f"{len(conversations)} chats, {calls} tool calls", text, args.no_pager)
 
 
+def window(args: argparse.Namespace) -> tuple[datetime | None, datetime | None]:
+	"""The window as local times; a chat is in it if it was active at any point inside."""
+	end = parse_time(args.end) if args.end else None
+	if args.start:
+		start = parse_time(args.start)
+	else:
+		hours = parse_duration(args.duration)
+		start = (end or datetime.now()) - timedelta(hours=hours) if hours else None
+	if start and end and start >= end:
+		sys.exit("tsdump: --from must be before --to.")
+	return start, end
+
+
+def parse_duration(text: str) -> float:
+	unit = text[-1].lower() if text and text[-1].isalpha() else "h"
+	try:
+		return float(text[:-1] if text[-1:].isalpha() else text) * UNITS[unit]
+	except (ValueError, KeyError):
+		sys.exit(f"tsdump: can't read the duration {text!r}; use 90m, 6h, 2d or hours.")
+
+
+def parse_time(text: str) -> datetime:
+	for form in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%H:%M"):
+		try:
+			parsed = datetime.strptime(text.strip(), form)
+		except ValueError:
+			continue
+		return datetime.combine(datetime.now().date(), parsed.time()) if form == "%H:%M" else parsed
+	sys.exit(f"tsdump: can't read the time {text!r}; use 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD' or 'HH:MM'.")
+
+
+def server_time(local: datetime) -> str:
+	return local.astimezone().astimezone(ZoneInfo(SERVER_TZ)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def label(start: datetime | None, end: datetime | None) -> str:
+	if not start and not end:
+		return "all time"
+	return f"{start:%Y-%m-%d %H:%M} → {end:%Y-%m-%d %H:%M}" if end else f"{start:%Y-%m-%d %H:%M} → now"
+
+
+def default_folder() -> str:
+	desktop = Path.home() / "Desktop"
+	return str(desktop) if desktop.is_dir() else str(Path.home() / "troubleshoot-dumps")
+
+
 def show(path: Path, counts: str, text: str, no_pager: bool):
 	"""Open the dump in a pager in a terminal, then print its path, so it stays on screen."""
 	pager = shlex.split(os.environ.get("TSDUMP_PAGER", "less -R -i -M"))
 	if no_pager or not sys.stdout.isatty() or not shutil.which(pager[0]):
-		print(f"{path}\n{counts}\n")
-		print(text)
+		try:
+			print(f"{path}\n{counts}\n")
+			print(text, flush=True)
+		except BrokenPipeError:  # a reader such as head stopped early; the file is saved
+			os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 		return
 	env = {**os.environ, "LESSCHARSET": os.environ.get("LESSCHARSET", "utf-8")}
 	try:
